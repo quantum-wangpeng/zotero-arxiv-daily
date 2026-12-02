@@ -1,0 +1,65 @@
+name: Temporary embedding API probe
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/embedding-api-probe.yml'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - name: Compare single and batched embedding requests
+        env:
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+          EMBEDDING_API_BASE: ${{ secrets.EMBEDDING_API_BASE }}
+          CUSTOM_CONFIG: ${{ vars.CUSTOM_CONFIG }}
+        run: |
+          printf "%b\n" "$CUSTOM_CONFIG" > config/custom.yaml
+          uv run python - <<'PY'
+          import time
+          from pathlib import Path
+          from hydra import compose, initialize_config_dir
+          from openai import OpenAI, APIStatusError
+          with initialize_config_dir(version_base=None, config_dir=str(Path("config").resolve())):
+              cfg = compose(config_name="default")
+          api = cfg.reranker.api
+          client = OpenAI(api_key=api.key, base_url=api.base_url, timeout=45, max_retries=0)
+          print("Probe model:", api.model, "| configured batch size:", api.get("batch_size"), flush=True)
+          samples = [
+              "Superconducting quantum circuits with tunable couplers.",
+              "Surface-code quantum error correction and leakage suppression.",
+              "Dispersive readout of superconducting transmon qubits.",
+              "Microwave crosstalk calibration in quantum processors.",
+              "Fault-tolerant logical gates and quantum error correction.",
+              "Distributed quantum computing with modular processors.",
+              "Quantum state tomography and gate characterization.",
+              "Coherent control and decoherence of solid-state qubits.",
+              "Quantum simulation of interacting many-body systems.",
+              "Design of scalable superconducting quantum architectures.",
+          ]
+          for count in (1, 5, 10, 1):
+              started = time.monotonic()
+              try:
+                  response = client.embeddings.create(input=samples[:count], model=api.model)
+                  data = response.data
+                  dimensions = sorted(set(len(x.embedding) for x in data))
+                  if len(data) != count or not dimensions or dimensions[0] == 0:
+                      print("Probe batch", count, "invalid response count:", len(data), flush=True)
+                  else:
+                      print("Probe batch", count, "SUCCESS; returned", len(data), "vectors; dimensions:", dimensions, "; seconds:", round(time.monotonic()-started,2), flush=True)
+              except APIStatusError as e:
+                  body = e.body if isinstance(e.body,dict) else {}
+                  error = body.get("error",body)
+                  if not isinstance(error,dict):
+                      error = {}
+                  code = error.get("code")
+                  known_internal = "Receive batching backend response failed!" in str(error.get("message",""))
+                  print("Probe batch", count, "FAILED; HTTP", e.status_code, type(e).__name__, "; internal backend error:", known_internal or code=="InternalError", "; seconds:", round(time.monotonic()-started,2), flush=True)
+              except Exception as e:
+                  print("Probe batch", count, "FAILED;", type(e).__name__, "; seconds:", round(time.monotonic()-started,2), flush=True)
+          PY
