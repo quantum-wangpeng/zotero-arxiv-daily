@@ -14,6 +14,7 @@ from typing import Any, Callable, TypeVar
 from loguru import logger
 import requests
 import random
+import re
 
 T = TypeVar("T")
 
@@ -107,6 +108,37 @@ def _extract_text_from_tar_worker(source_url: str, paper_id: str, paper_title: s
         return file_contents["all"]
 
 
+def _paper_from_rss(entry, paper_id: str) -> Paper:
+    # The arXiv Atom feed supplies title, abstract and dc:creator.
+    # Do not make further arXiv requests after a forbidden API response.
+    title = " ".join(str(entry.get("title", "")).split())
+    summary = str(entry.get("summary", "")).strip()
+    abstract = re.sub(
+        r"^\s*arXiv:\S+\s+Announce Type:\s*\S+\s+Abstract:\s*",
+        "", summary, count=1, flags=re.IGNORECASE,
+    ).strip()
+    if not title or not abstract or not re.fullmatch(
+        r"(?:\d{4}\.\d{4,5}|[A-Za-z][A-Za-z0-9.-]*/\d{7})(?:v\d+)?", paper_id
+    ):
+        raise ValueError(f"RSS entry lacks usable metadata: {paper_id}")
+    names = [
+        str(author.get("name", "")).strip()
+        for author in entry.get("authors", [])
+        if author.get("name")
+    ]
+    if not names:
+        creator = entry.get("author") or entry.get("dc_creator") or ""
+        names = [str(creator)] if creator else []
+    # arXiv encodes comma-separated names in a single dc:creator element.
+    authors = [name.strip() for value in names for name in value.split(",") if name.strip()]
+    return Paper(
+        source="arxiv", title=title, authors=authors, abstract=abstract,
+        url=f"https://arxiv.org/abs/{paper_id}",
+        pdf_url=f"https://arxiv.org/pdf/{paper_id}",
+        full_text=None,
+    )
+
+
 @register_retriever("arxiv")
 class ArxivRetriever(BaseRetriever):
     def __init__(self, config):
@@ -114,8 +146,10 @@ class ArxivRetriever(BaseRetriever):
         if self.config.source.arxiv.category is None:
             raise ValueError("category must be specified for arxiv.")
 
-    def _retrieve_raw_papers(self) -> list[ArxivResult]:
-        client = arxiv.Client(num_retries=10, delay_seconds=10)
+    def _retrieve_raw_papers(self) -> list[ArxivResult | Paper]:
+        # Retry at the batch level, not inside the library: a 403 must not
+        # trigger repeated requests against an access restriction.
+        client = arxiv.Client(num_retries=0, delay_seconds=10)
         query = '+'.join(self.config.source.arxiv.category)
         include_cross_list = self.config.source.arxiv.get("include_cross_list", False)
         # Retrieve RSS paper IDs and log enough metadata to diagnose empty feeds.
@@ -152,11 +186,12 @@ class ArxivRetriever(BaseRetriever):
             announce_type = entry.get("arxiv_announce_type", "new")
             announce_types[announce_type] = announce_types.get(announce_type, 0) + 1
 
-        all_paper_ids = [
-            i.id.removeprefix("oai:arXiv.org:")
+        entries_by_id = {
+            i.get("id", "").removeprefix("oai:arXiv.org:"): i
             for i in entries
             if i.get("arxiv_announce_type", "new") in allowed_announce_types
-        ]
+        }
+        all_paper_ids = list(entries_by_id)
         logger.info(
             f"arXiv RSS: announce_types={announce_types}, "
             f"eligible_papers={len(all_paper_ids)}, include_cross_list={include_cross_list}"
@@ -169,10 +204,28 @@ class ArxivRetriever(BaseRetriever):
         if self.config.executor.debug:
             all_paper_ids = all_paper_ids[:10]
 
+        def rss_fallback(status: int) -> list[Paper]:
+            # Rebuild the whole selected set from the same feed. This avoids
+            # duplicate papers and any extra arXiv requests during this run.
+            logger.warning(
+                f"arXiv API HTTP {status}; switching to RSS-only metadata. "
+                "No further arXiv requests; full text and affiliations unavailable."
+            )
+            papers = []
+            for paper_id in all_paper_ids:
+                try:
+                    papers.append(_paper_from_rss(entries_by_id[paper_id], paper_id))
+                except ValueError as exc:
+                    logger.warning(str(exc))
+            logger.warning(f"RSS-only fallback recovered {len(papers)}/{len(all_paper_ids)} papers")
+            if not papers:
+                raise RuntimeError("arXiv API unavailable and RSS fallback has no usable papers")
+            return papers
+
         # Get full information of each paper from arxiv api
         bar = tqdm(total=len(all_paper_ids))
 
-        max_batch_retries = 8
+        max_batch_retries = 3
         batch_retry_delay = 60
         retryable_statuses = {429, 500, 502, 503, 504}
 
@@ -190,6 +243,10 @@ class ArxivRetriever(BaseRetriever):
 
                 except arxiv.HTTPError as exc:
                     status = getattr(exc, "status", None)
+
+                    if status == 403:
+                        bar.close()
+                        return rss_fallback(status)
 
                     if status == 406:
                         logger.warning(
@@ -209,7 +266,11 @@ class ArxivRetriever(BaseRetriever):
                         )
 
                         sleep(wait)
+                    elif status in retryable_statuses:
+                        bar.close()
+                        return rss_fallback(status)
                     else:
+                        bar.close()
                         raise
 
             if fallback_to_single:
@@ -221,6 +282,9 @@ class ArxivRetriever(BaseRetriever):
                         recovered += len(papers)
                     except arxiv.HTTPError as exc:
                         status = getattr(exc, "status", None)
+                        if status == 403 or status in retryable_statuses:
+                            bar.close()
+                            return rss_fallback(status)
                         logger.warning(
                             f"Skipping arXiv paper {paper_id} due to API error status {status}"
                         )
@@ -240,7 +304,9 @@ class ArxivRetriever(BaseRetriever):
 
         return raw_papers
 
-    def convert_to_paper(self, raw_paper: ArxivResult) -> Paper:
+    def convert_to_paper(self, raw_paper: ArxivResult | Paper) -> Paper:
+        if isinstance(raw_paper, Paper):
+            return raw_paper
         title = raw_paper.title
         authors = [a.name for a in raw_paper.authors]
         abstract = raw_paper.summary
