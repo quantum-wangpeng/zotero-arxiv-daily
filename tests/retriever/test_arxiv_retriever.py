@@ -265,3 +265,96 @@ def test_arxiv_rss_empty_invalid_document_is_not_treated_as_no_papers(
     monkeypatch.setattr(arxiv_retriever.feedparser, "parse", lambda _: feed)
     with pytest.raises(RuntimeError, match="no feed title or entries"):
         ArxivRetriever(config)._retrieve_raw_papers()
+
+
+def test_arxiv_403_uses_rss_metadata_without_further_requests(
+    config, mock_feedparser, monkeypatch
+):
+    calls = []
+    class ForbiddenClient:
+        def __init__(self, **kwargs):
+            assert kwargs["num_retries"] == 0
+        def results(self, search):
+            calls.append(list(search.id_list))
+            raise arxiv_retriever.arxiv.HTTPError(
+                "https://export.arxiv.org/api/query", 0, 403
+            )
+
+    monkeypatch.setattr(arxiv_retriever.arxiv, "Client", ForbiddenClient)
+    monkeypatch.setattr("zotero_arxiv_daily.retriever.base.sleep", lambda _: None)
+    def unexpected_download(*args):
+        raise AssertionError("RSS fallback must not download full text")
+    for method in ("extract_text_from_tar", "extract_text_from_html", "extract_text_from_pdf"):
+        monkeypatch.setattr(arxiv_retriever, method, unexpected_download)
+    retriever = ArxivRetriever(config)
+    raw = retriever._retrieve_raw_papers()
+    expected = [e for e in mock_feedparser.entries if e.get("arxiv_announce_type") == "new"]
+    assert len(raw) == len(expected)
+    assert len(calls) == 1
+    for paper, entry in zip(raw, expected):
+        assert retriever.convert_to_paper(paper) is paper
+        assert paper.title == entry.title
+        assert paper.abstract
+        assert not paper.abstract.startswith("arXiv:")
+        assert paper.authors
+        assert paper.url.startswith("https://arxiv.org/abs/")
+        assert paper.pdf_url.startswith("https://arxiv.org/pdf/")
+        assert paper.full_text is None
+
+
+def test_arxiv_403_after_406_stops_single_requests(config, mock_feedparser, monkeypatch):
+    calls = []
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        def results(self, search):
+            calls.append(list(search.id_list))
+            status = 406 if len(calls) == 1 else 403
+            raise arxiv_retriever.arxiv.HTTPError(
+                "https://export.arxiv.org/api/query", 0, status
+            )
+    monkeypatch.setattr(arxiv_retriever.arxiv, "Client", Client)
+    raw = ArxivRetriever(config)._retrieve_raw_papers()
+    assert len(calls) == 2
+    assert len(raw) == sum(e.get("arxiv_announce_type") == "new" for e in mock_feedparser.entries)
+    assert all(p.full_text is None for p in raw)
+
+
+def test_arxiv_transient_errors_use_bounded_retries(config, mock_feedparser, monkeypatch):
+    calls = []
+    waits = []
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        def results(self, search):
+            calls.append(list(search.id_list))
+            raise arxiv_retriever.arxiv.HTTPError(
+                "https://export.arxiv.org/api/query", 0, 429
+            )
+    monkeypatch.setattr(arxiv_retriever.arxiv, "Client", Client)
+    monkeypatch.setattr(arxiv_retriever, "sleep", waits.append)
+    monkeypatch.setattr(arxiv_retriever.random, "randint", lambda a, b: 0)
+    raw = ArxivRetriever(config)._retrieve_raw_papers()
+    assert len(calls) == 3
+    assert waits == [60, 120]
+    assert len(raw) == sum(e.get("arxiv_announce_type") == "new" for e in mock_feedparser.entries)
+
+
+def test_arxiv_rss_fallback_rejects_missing_metadata(config, monkeypatch):
+    import pytest
+    feed = SimpleNamespace(
+        status=200, bozo=False, feed=SimpleNamespace(title="arXiv quant-ph"),
+        entries=[{"id": "oai:arXiv.org:2610.00001v1", "arxiv_announce_type": "new",
+                  "title": "Missing abstract"}],
+    )
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        def results(self, search):
+            raise arxiv_retriever.arxiv.HTTPError(
+                "https://export.arxiv.org/api/query", 0, 403
+            )
+    monkeypatch.setattr(arxiv_retriever.feedparser, "parse", lambda _: feed)
+    monkeypatch.setattr(arxiv_retriever.arxiv, "Client", Client)
+    with pytest.raises(RuntimeError, match="RSS fallback has no usable papers"):
+        ArxivRetriever(config)._retrieve_raw_papers()
